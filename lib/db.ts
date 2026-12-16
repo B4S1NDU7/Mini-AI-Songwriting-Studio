@@ -1,6 +1,5 @@
-import { mkdirSync } from "node:fs";
-import path from "node:path";
-import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { MongoClient, MongoServerError } from "mongodb";
+import type { ClientSession, Db } from "mongodb";
 
 export interface UserRow {
   id: string;
@@ -18,6 +17,17 @@ export interface PublicUser {
   reservedCredits: number;
 }
 
+export interface CreditBalance {
+  credits: number;
+  reservedCredits: number;
+}
+
+export interface SessionRow {
+  token_hash: string;
+  user_id: string;
+  expires_at: Date;
+}
+
 export interface GenerationRow {
   id: string;
   kind: "lyrics" | "prompt";
@@ -28,56 +38,87 @@ export interface GenerationRow {
   created_at: string;
 }
 
-const databasePath =
-  process.env.DATABASE_PATH ?? path.join(process.cwd(), "data", "studio.sqlite");
-mkdirSync(path.dirname(databasePath), { recursive: true });
-
-const database = new DatabaseSync(databasePath);
-database.exec(`
-  PRAGMA foreign_keys = ON;
-  PRAGMA journal_mode = WAL;
-  PRAGMA busy_timeout = 5000;
-  CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    credits INTEGER NOT NULL DEFAULT 10 CHECK (credits >= 0),
-    reserved_credits INTEGER NOT NULL DEFAULT 0 CHECK (reserved_credits >= 0),
-    created_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions(user_id);
-  CREATE TABLE IF NOT EXISTS generations (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('lyrics', 'prompt')),
-    title TEXT NOT NULL,
-    content TEXT NOT NULL,
-    details_json TEXT NOT NULL,
-    credits_spent INTEGER NOT NULL CHECK (credits_spent > 0),
-    created_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS generations_user_created_idx
-    ON generations(user_id, created_at DESC);
-`);
-
-export function getDatabase(): DatabaseSync {
-  return database;
+export interface GenerationDocument extends GenerationRow {
+  user_id: string;
 }
 
-export function transaction<T>(callback: () => T): T {
-  database.exec("BEGIN IMMEDIATE");
+type MongoGlobal = typeof globalThis & {
+  __museMongoClient?: MongoClient;
+  __museMongoDatabase?: Promise<Db>;
+};
+
+const globalForMongo = globalThis as MongoGlobal;
+
+export function getDatabase(): Promise<Db> {
+  const uri = process.env.MONGODB_URI;
+  if (!uri) {
+    throw new Error("MONGODB_URI must be configured on the server.");
+  }
+
+  if (!globalForMongo.__museMongoDatabase) {
+    const client = new MongoClient(uri, {
+      maxPoolSize: 10,
+      serverSelectionTimeoutMS: 10_000,
+    });
+    globalForMongo.__museMongoClient = client;
+
+    const connection = client.connect().then(async () => {
+      const database = client.db(process.env.MONGODB_DATABASE || undefined);
+      await Promise.all([
+        database.collection<UserRow>("users").createIndex({ id: 1 }, { unique: true }),
+        database.collection<UserRow>("users").createIndex({ email: 1 }, { unique: true }),
+        database.collection<SessionRow>("sessions").createIndex({ token_hash: 1 }, { unique: true }),
+        database.collection<SessionRow>("sessions").createIndex(
+          { expires_at: 1 },
+          { expireAfterSeconds: 0 },
+        ),
+        database.collection<GenerationDocument>("generations").createIndex({ id: 1 }, { unique: true }),
+        database.collection<GenerationDocument>("generations").createIndex({
+          user_id: 1,
+          created_at: -1,
+        }),
+      ]);
+      return database;
+    });
+
+    globalForMongo.__museMongoDatabase = connection.catch(async (error: unknown) => {
+      if (globalForMongo.__museMongoClient === client) {
+        delete globalForMongo.__museMongoClient;
+        delete globalForMongo.__museMongoDatabase;
+      }
+      await client.close();
+      throw error;
+    });
+  }
+
+  return globalForMongo.__museMongoDatabase;
+}
+
+export async function closeDatabase(): Promise<void> {
+  const client = globalForMongo.__museMongoClient;
+  delete globalForMongo.__museMongoClient;
+  delete globalForMongo.__museMongoDatabase;
+  await client?.close();
+}
+
+export async function withTransaction<T>(
+  callback: (session: ClientSession) => Promise<T>,
+): Promise<T> {
+  await getDatabase();
+  const client = globalForMongo.__museMongoClient;
+  if (!client) {
+    throw new Error("MongoDB client is not connected.");
+  }
+
+  const session = client.startSession();
+  let result!: T;
   try {
-    const result = callback();
-    database.exec("COMMIT");
+    await session.withTransaction(async () => {
+      result = await callback(session);
+    });
     return result;
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
+  } finally {
+    await session.endSession();
   }
 }
 
@@ -90,39 +131,36 @@ export function publicUser(row: UserRow): PublicUser {
   };
 }
 
-export function readUser(id: string): UserRow | undefined {
-  return getDatabase()
-    .prepare("SELECT id, email, password_hash, credits, reserved_credits, created_at FROM users WHERE id = ?")
-    .get(id) as UserRow | undefined;
+export async function readUser(id: string): Promise<UserRow | undefined> {
+  const row = await (await getDatabase()).collection<UserRow>("users").findOne({ id });
+  return row ?? undefined;
 }
 
-export function insertUser(user: UserRow): void {
-  getDatabase()
-    .prepare(
-      "INSERT INTO users (id, email, password_hash, credits, reserved_credits, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-    )
-    .run(
-      user.id,
-      user.email,
-      user.password_hash,
-      user.credits,
-      user.reserved_credits,
-      user.created_at,
-    );
+export async function findUserByEmail(email: string): Promise<UserRow | undefined> {
+  const row = await (await getDatabase()).collection<UserRow>("users").findOne({ email });
+  return row ?? undefined;
 }
 
-export function generationFromSql(row: Record<string, SQLOutputValue>): GenerationRow {
-    const { id, kind, title, content, details_json, credits_spent, created_at } = row;
-    if (
-      typeof id !== "string" ||
-      (kind !== "lyrics" && kind !== "prompt") ||
-      typeof title !== "string" ||
-      typeof content !== "string" ||
-      typeof details_json !== "string" ||
-      typeof credits_spent !== "number" ||
-      typeof created_at !== "string"
-    ) {
-      throw new Error("The generation record in the database is invalid.");
-    }
-    return { id, kind, title, content, details_json, credits_spent, created_at };
+export async function insertUser(user: UserRow): Promise<void> {
+  await (await getDatabase()).collection<UserRow>("users").insertOne(user);
+}
+
+export function isDuplicateKeyError(error: unknown): boolean {
+  return error instanceof MongoServerError && error.code === 11000;
+}
+
+export function generationFromDocument(row: GenerationDocument): GenerationRow {
+  const { id, kind, title, content, details_json, credits_spent, created_at } = row;
+  if (
+    typeof id !== "string" ||
+    (kind !== "lyrics" && kind !== "prompt") ||
+    typeof title !== "string" ||
+    typeof content !== "string" ||
+    typeof details_json !== "string" ||
+    typeof credits_spent !== "number" ||
+    typeof created_at !== "string"
+  ) {
+    throw new Error("The generation record in the database is invalid.");
+  }
+  return { id, kind, title, content, details_json, credits_spent, created_at };
 }

@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { NextResponse } from "next/server";
 import { createSession } from "@/lib/auth";
-import { getDatabase, publicUser, type UserRow } from "@/lib/db";
+import {
+  findUserByEmail,
+  insertUser,
+  isDuplicateKeyError,
+  publicUser,
+  type UserRow,
+} from "@/lib/db";
 import { registerSchema } from "@/lib/validation";
 
 export const runtime = "nodejs";
@@ -18,9 +24,7 @@ export async function POST(request: Request) {
   }
 
   const email = parsed.data.email.toLowerCase();
-  const existing = getDatabase()
-    .prepare("SELECT id FROM users WHERE email = ?")
-    .get(email);
+  const existing = await findUserByEmail(email);
   if (existing) {
     return NextResponse.json({ error: "An account with that email already exists. Try signing in." }, { status: 409 });
   }
@@ -34,13 +38,9 @@ export async function POST(request: Request) {
     created_at: new Date().toISOString(),
   };
   try {
-    getDatabase()
-      .prepare(
-        "INSERT INTO users (id, email, password_hash, credits, reserved_credits, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(user.id, user.email, user.password_hash, user.credits, user.reserved_credits, user.created_at);
+    await insertUser(user);
   } catch (error) {
-    if (error instanceof Error && error.message.includes("UNIQUE constraint failed")) {
+    if (isDuplicateKeyError(error)) {
       return NextResponse.json({ error: "An account with that email already exists. Try signing in." }, { status: 409 });
     }
     throw error;

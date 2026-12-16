@@ -12,11 +12,13 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/credits.test.mjs tests/ai.test.mjs",
-    "seed:demo": "node --experimental-strip-types scripts/seed-demo.mjs"
+    "seed:demo": "node --env-file-if-exists=.env --experimental-strip-types scripts/seed-demo.mjs",
+    "migrate:sqlite": "node --env-file-if-exists=.env --experimental-strip-types scripts/migrate-sqlite-to-mongodb.mjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
     "lucide-react": "^1.93.0",
+    "mongodb": "^7.10.1",
     "next": "^16.5.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

@@ -1,48 +1,59 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import test, { after, before } from "node:test";
 
 let database;
 let db;
 let credits;
-let directory;
+const testUri = process.env.MONGODB_TEST_URI;
+const testOptions = {
+  skip: testUri ? false : "Set MONGODB_TEST_URI to run MongoDB integration tests.",
+};
 
 before(async () => {
-  directory = mkdtempSync(path.join(os.tmpdir(), "muse-credit-test-"));
-  process.env.DATABASE_PATH = path.join(directory, "test.sqlite");
+  if (!testUri) return;
+  process.env.MONGODB_URI = testUri;
+  process.env.MONGODB_DATABASE = `mt_${randomUUID().replace(/-/g, "")}`;
   db = await import("../lib/db.ts");
   credits = await import("../lib/credits.ts");
-  database = db.getDatabase();
-  db.insertUser({
-    id: "concurrency-user",
-    email: "concurrency@example.test",
+  database = await db.getDatabase();
+});
+
+after(async () => {
+  if (database) {
+    await Promise.all(
+      ["users", "sessions", "generations"].map((name) =>
+        database.collection(name).deleteMany({}),
+      ),
+    );
+  }
+  await db?.closeDatabase();
+});
+
+async function createUser() {
+  const id = randomUUID();
+  await db.insertUser({
+    id,
+    email: `${id}@example.test`,
     password_hash: "test-hash",
     credits: 10,
     reserved_credits: 0,
     created_at: new Date().toISOString(),
   });
-});
+  return id;
+}
 
-after(() => {
-  database?.close();
-  if (directory) rmSync(directory, { recursive: true, force: true });
-});
-
-test("only one simultaneous request can reserve the remaining cost", async () => {
+test("only one simultaneous request can reserve the remaining credits", testOptions, async () => {
+  const userId = await createUser();
   const outcomes = await Promise.all(
-    Array.from({ length: 12 }, () =>
-      Promise.resolve().then(() => credits.reserveCredits("concurrency-user", 10)),
-    ),
+    Array.from({ length: 12 }, () => credits.reserveCredits(userId, 10)),
   );
   assert.equal(outcomes.filter(Boolean).length, 1);
-  const reserved = db.readUser("concurrency-user");
+  const reserved = await db.readUser(userId);
   assert.equal(reserved?.credits, 10);
   assert.equal(reserved?.reserved_credits, 10);
 
-  credits.commitGeneration("concurrency-user", {
+  const balance = await credits.commitGeneration(userId, {
     id: randomUUID(),
     kind: "lyrics",
     title: "Test song",
@@ -51,36 +62,25 @@ test("only one simultaneous request can reserve the remaining cost", async () =>
     credits_spent: 10,
     created_at: new Date().toISOString(),
   });
-  const completed = db.readUser("concurrency-user");
+  assert.deepEqual(balance, { credits: 0, reservedCredits: 0 });
+
+  const completed = await db.readUser(userId);
   assert.equal(completed?.credits, 0);
   assert.equal(completed?.reserved_credits, 0);
 });
 
-test("releasing a failed generation reservation does not charge credits", () => {
-  assert.equal(credits.reserveCredits("concurrency-user", 2), false);
-  database.prepare("UPDATE users SET credits = 10 WHERE id = ?").run("concurrency-user");
-  assert.equal(credits.reserveCredits("concurrency-user", 2), true);
-  credits.releaseCredits("concurrency-user", 2);
-  const user = db.readUser("concurrency-user");
+test("releasing a failed generation reservation does not charge credits", testOptions, async () => {
+  const userId = await createUser();
+  assert.equal(await credits.reserveCredits(userId, 2), true);
+  await credits.releaseCredits(userId, 2);
+  const user = await db.readUser(userId);
   assert.equal(user?.credits, 10);
   assert.equal(user?.reserved_credits, 0);
 });
 
-test("failed history insert rolls back the debit and reservation together", () => {
+test("failed history insert rolls back the debit and reservation together", testOptions, async () => {
+  const userId = await createUser();
   const duplicateId = randomUUID();
-  database.prepare(
-    "INSERT INTO generations (id, user_id, kind, title, content, details_json, credits_spent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run(
-    duplicateId,
-    "concurrency-user",
-    "prompt",
-    "Already saved",
-    "Existing prompt",
-    "{}",
-    2,
-    new Date().toISOString(),
-  );
-  assert.equal(credits.reserveCredits("concurrency-user", 2), true);
   const generation = {
     id: duplicateId,
     kind: "prompt",
@@ -90,9 +90,12 @@ test("failed history insert rolls back the debit and reservation together", () =
     credits_spent: 2,
     created_at: new Date().toISOString(),
   };
-  assert.throws(() => credits.commitGeneration("concurrency-user", generation));
-  const user = db.readUser("concurrency-user");
+  await database.collection("generations").insertOne({ ...generation, user_id: userId });
+  assert.equal(await credits.reserveCredits(userId, 2), true);
+  await assert.rejects(credits.commitGeneration(userId, generation));
+
+  const user = await db.readUser(userId);
   assert.equal(user?.credits, 10);
   assert.equal(user?.reserved_credits, 2);
-  credits.releaseCredits("concurrency-user", 2);
+  await credits.releaseCredits(userId, 2);
 });

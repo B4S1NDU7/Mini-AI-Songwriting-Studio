@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { getDatabase, insertUser } from "../lib/db.ts";
+import { findUserByEmail, insertUser } from "../lib/db.ts";
 
 if (process.env.NODE_ENV === "production") {
   throw new Error("The demo account must never be seeded in production.");
@@ -8,8 +8,7 @@ if (process.env.NODE_ENV === "production") {
 
 const email = "demo@muse.studio";
 const password = "MuseDemo2026!";
-const database = getDatabase();
-const existing = database.prepare("SELECT password_hash FROM users WHERE email = ?").get(email);
+const existing = await findUserByEmail(email);
 
 if (existing) {
   if (!(await bcrypt.compare(password, existing.password_hash))) {

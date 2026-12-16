@@ -7,7 +7,7 @@ A responsive Next.js songwriting workspace with original AI lyric generation, de
 - **Lyric generator:** topic, genre, mood, and language; costs 5 credits.
 - **Music-prompt generator:** idea, genre, mood, instruments, vocal style, and tempo/energy; costs 2 credits.
 - **Accounts:** signup and login with bcrypt password hashes, random opaque sessions, hashed session tokens, and HttpOnly/SameSite cookies.
-- **Credits:** each new account starts with 10 credits. A SQLite conditional update reserves capacity before calling the model, so concurrent requests cannot overspend. Credits are charged and the generation is saved in one transaction only after the AI returns usable text. Errors release the reservation.
+- **Credits:** each new account starts with 10 credits. An atomic MongoDB update reserves capacity before calling the model, so concurrent requests cannot overspend. Credits are charged and the generation is saved in one transaction only after the AI returns usable text. Errors release the reservation.
 - **History:** the last 50 saved generations per account, with a quick preview, copy, and text-file download.
 - **Server-side AI:** choose Gemini or OpenAI in the server-only environment configuration. API keys are never sent to client code.
 - **Accessible, responsive UI:** keyboard focus states, mobile layout, form feedback, loading states, and reduced-motion support.
@@ -19,22 +19,23 @@ Requirements: Node.js 22.13+ (Node 22.23+ recommended) and npm.
 1. Copy `.env.example` to `.env`.
 2. The recommended free-tier option is Gemini: create a key in [Google AI Studio](https://aistudio.google.com/apikey), keep `AI_PROVIDER=gemini`, and add it as `GEMINI_API_KEY` in `.env`.
 3. If you have **unused OpenAI promotional API credits**, set `AI_PROVIDER=openai`, add your key as `OPENAI_API_KEY`, and use `OPENAI_MODEL=gpt-6-luna` (or a model available to your account). Confirm no paid balance or billing is enabled and turn off auto-recharge before testing. OpenAI API keys use separate API billing; a ChatGPT subscription is not API credit. Do not prefix either key with `NEXT_PUBLIC_`.
-4. Install and start:
+4. Configure `MONGODB_URI` and, optionally, `MONGODB_DATABASE` in `.env`. Use a MongoDB replica set that supports multi-document transactions.
+5. Install and start:
 
    ```sh
    npm install
    npm run dev
    ```
 
-5. Open [http://localhost:3000](http://localhost:3000) and create an account. New accounts receive 10 credits.
+6. Open [http://localhost:3000](http://localhost:3000) and create an account. New accounts receive 10 credits.
 
-To create the local evaluator login instead, run `npm run seed:demo` before starting the app. It prints the credentials listed below; this is only for local testing.
+To create the evaluator login instead, run `npm run seed:demo` after configuring MongoDB. It prints the credentials listed below; this is only for local testing.
 
-The SQLite database is created automatically at `data/studio.sqlite` (or `DATABASE_PATH`). It is excluded from Git. Back up the database file to preserve local accounts and saved generations.
+MongoDB collections and indexes are initialized automatically on first connection. Keep the connection URL server-only; never prefix it with `NEXT_PUBLIC_`.
 
 ### Test login (local only)
 
-For local evaluation, run `npm run seed:demo` once, then sign in with **demo@muse.studio** / **MuseDemo2026!**. This creates a normal local account with 10 credits and is blocked when `NODE_ENV=production`; never expose this demo account or password in a deployed application. Alternatively, create a regular account from the signup page and share its credentials securely with your evaluator.
+For local evaluation, run `npm run seed:demo` once, then sign in with **demo@muse.studio** / **MuseDemo2026!**. This creates an account in the configured MongoDB database and is blocked when `NODE_ENV=production`; never expose this demo account or password in a deployed application. Alternatively, create a regular account from the signup page and share its credentials securely with your evaluator.
 
 ### AI provider and free-tier setup
 
@@ -46,17 +47,27 @@ The Gemini free tier is the safest choice for assessment because it has publishe
 
 ## Persistence and deployment
 
-This repository uses Node's built-in SQLite driver to keep local setup self-contained and persist accounts/history across local restarts. Deploy it on a Node host with a **persistent writable disk** and set `DATABASE_PATH` to that disk. Typical serverless filesystems (including a default Vercel function filesystem) are ephemeral and are not suitable for this SQLite setup. For serverless hosting, migrate the data layer to managed Postgres (for example, Neon or Supabase), provision the database, and configure its secret connection URL before deployment.
+The app stores users, sessions, credits, and generation history in MongoDB. A MongoDB replica set with multi-document transaction support is required for safe credit charging. Create a database with MongoDB Atlas or another compatible provider, then set `MONGODB_URI` and optionally `MONGODB_DATABASE` in the hosting provider's server-side environment settings. The app can run on a Node.js host or a serverless Next.js host such as Vercel; MongoDB persists data independently of the app filesystem.
 
-Deploying also requires an operator-provided key for the selected provider and a persistent database host. Neither hosting account nor secrets were supplied with this workspace, so there is no live URL or shared test account claimed here.
+### Migrating an existing local SQLite database
+
+The one-time migration script copies users, sessions, and generations to an **empty** MongoDB database. Set `MONGODB_URI` (and optionally `MONGODB_DATABASE`) in your environment, then run:
+
+```sh
+npm run migrate:sqlite
+```
+
+By default, it reads `data/studio.sqlite`. To select another source, set `SQLITE_DATABASE_PATH` to its path. The destination must support transactions. The script refuses to import into non-empty collections and leaves the SQLite file unchanged. Back up both databases before migration.
+
+Deploying also requires an operator-provided key for the selected AI provider and a MongoDB connection URL. Neither hosting account nor secrets were supplied with this workspace, so there is no live URL or shared test account claimed here.
 
 ## Security and operational notes
 
 - Passwords use bcrypt; session identifiers are cryptographically random and only their SHA-256 digests are stored.
 - Auth cookies are HttpOnly, SameSite=Lax, and Secure in production. API inputs are validated and length-capped server-side.
-- Credit reservation uses an atomic SQLite `UPDATE ... WHERE credits - reserved_credits >= cost`; final debit and history insert are transactional. A model failure or failed save releases the reservation.
+- Credit reservation uses one atomic conditional MongoDB document update; final debit and history insert run in a MongoDB transaction. A model failure or failed save releases the reservation.
 - The server sets a 60-second AI timeout, reports configuration/quota/provider failures, and never returns provider keys to the browser.
-- Configure HTTPS, backups, rate limiting, database monitoring, privacy disclosures, and a managed database before public production use. Local SQLite is not a horizontally scaled/serverless database.
+- Configure HTTPS, backups, rate limiting, database monitoring, privacy disclosures, and a transaction-capable MongoDB deployment before public production use.
 - Review the applicable Gemini API terms and do not use unpaid Gemini for users in restricted regions or users under 18.
 
 ## Assessment answers (submission draft)
@@ -69,7 +80,7 @@ I checked Google's official Gemini model, pricing, rate-limit, and terms pages r
 
 ### 2. Two requests arrive simultaneously when a user has enough credits for only one. How do you prevent both from spending them?
 
-I reserve credits with one conditional database update: increase `reserved_credits` only when `credits - reserved_credits` is still at least the request cost. SQLite serializes that write, so only one concurrent request can win the condition. After the model returns valid text, a transaction deducts the credits, clears the reservation, and saves the generation together. If the model or save fails, the reservation is released and no credits are charged.
+I reserve credits with one conditional MongoDB update: increase `reserved_credits` only when the document still has enough unreserved credits. MongoDB applies each single-document update atomically, so concurrent requests cannot both reserve the same balance. After the model returns valid text, a transaction deducts the credits, clears the reservation, and saves the generation together. If the model or save fails, the reservation is released and no credits are charged.
 
 ### 3. Which AI coding tools did you use? Give one example where AI helped and one where its output needed fixing.
 
@@ -81,17 +92,17 @@ I would create Stripe Products and Prices, then use Checkout for the subscriptio
 
 ### 5. Your application is live but suddenly becomes slow. What would you investigate first?
 
-I would first confirm the scope and timing using request latency, error-rate, traffic, and deployment metrics, then trace one slow request end to end. I would separate time spent waiting on Gemini from app-server, SQLite/database, and network time; provider quota or latency can dominate generation requests. I would check recent deployments, logs, database locks/slow queries, CPU/memory, and traffic spikes, then reproduce with a small load test and fix the measured bottleneck. I would avoid adding caching or scaling until the traces identify the cause.
+I would first confirm the scope and timing using request latency, error-rate, traffic, and deployment metrics, then trace one slow request end to end. I would separate time spent waiting on Gemini from app-server, MongoDB, and network time; provider quota or latency can dominate generation requests. I would check recent deployments, logs, slow queries, CPU/memory, and traffic spikes, then reproduce with a small load test and fix the measured bottleneck. I would avoid adding caching or scaling until the traces identify the cause.
 
 ## AI usage note
 
 - **Tool used:** GitHub Copilot in VS Code / Copilot coding assistant.
 - **Useful prompts used:** “Build a responsive songwriting studio with lyric and music-prompt forms”; “Keep model requests server-side, validate inputs, and preserve credits when the provider fails”; “Research the official current Gemini free-tier model, quotas, and terms”; “Review concurrency behavior when two generation requests share one user's balance.”
-- **Review/fix example:** the provider's model catalog showed that `gemini-2.5-flash` had been deprecated and automatically routes to the current `gemini-3.5-flash-lite`; the code and provider explanation were updated to use the current stable model. The SQLite reservation logic was also reviewed against the simultaneous-request requirement.
+- **Review/fix example:** the provider's model catalog showed that `gemini-2.5-flash` had been deprecated and automatically routes to the current `gemini-3.5-flash-lite`; the code and provider explanation were updated to use the current stable model. The MongoDB reservation logic was also reviewed against the simultaneous-request requirement.
 
 ## Three improvements with two more hours
 
-1. Move from local SQLite to managed Postgres and add automated backup/restore and migration tooling for a production deployment.
+1. Add versioned MongoDB schema migrations, automated backup/restore checks, and monitoring for a production deployment.
 2. Add focused automated tests for account/session behavior, failure refunds, and concurrent credit reservations, plus provider-mocked generation tests.
 3. Add a richer draft editor with autosave/revision history and shareable exports, alongside production rate limits and operational monitoring.
 
@@ -102,3 +113,5 @@ npm test
 npm run typecheck
 npm run build
 ```
+
+The credit integration tests use a separate replica-set database configured with `MONGODB_TEST_URI`; they create and drop a uniquely named test database. Without that variable, those integration tests are skipped.

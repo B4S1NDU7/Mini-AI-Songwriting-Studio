@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { AiGenerationError, generateWithAI } from "@/lib/ai";
 import { getCurrentUser } from "@/lib/auth";
-import { getDatabase, type GenerationRow } from "@/lib/db";
+import type { GenerationRow } from "@/lib/db";
 import { commitGeneration, releaseCredits, reserveCredits } from "@/lib/credits";
 import { generateSchema } from "@/lib/validation";
 
@@ -23,7 +23,7 @@ export async function POST(request: Request) {
 
   const input = parsed.data;
   const cost = costs[input.kind];
-  if (!reserveCredits(user.id, cost)) {
+  if (!(await reserveCredits(user.id, cost))) {
     return NextResponse.json(
       { error: `You need ${cost} available credits for this generation.`, code: "INSUFFICIENT_CREDITS" },
       { status: 402 },
@@ -50,21 +50,16 @@ export async function POST(request: Request) {
       credits_spent: cost,
       created_at: createdAt,
     };
-    commitGeneration(user.id, generation);
+    const balance = await commitGeneration(user.id, generation);
     finalized = true;
-
-    const database = getDatabase();
-    const balance = database
-      .prepare("SELECT credits, reserved_credits FROM users WHERE id = ?")
-      .get(user.id) as { credits: number; reserved_credits: number };
     return NextResponse.json({
       generation,
       credits: balance.credits,
-      reservedCredits: balance.reserved_credits,
+      reservedCredits: balance.reservedCredits,
     });
   } catch (error) {
     if (!finalized) {
-      releaseCredits(user.id, cost);
+      await releaseCredits(user.id, cost);
     }
 
     if (error instanceof AiGenerationError) {

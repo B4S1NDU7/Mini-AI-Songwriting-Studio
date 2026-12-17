@@ -29,13 +29,13 @@ Requirements: Node.js 22.13+ (Node 22.23+ recommended) and npm.
 
 6. Open [http://localhost:3000](http://localhost:3000) and create an account. New accounts receive 10 credits.
 
-To create the evaluator login instead, run `npm run seed:demo` after configuring MongoDB. It prints the credentials listed below; this is only for local testing.
+To create a local-only demo login, run `npm run seed:demo` after configuring MongoDB. The demo seeder is blocked in production.
 
 MongoDB collections and indexes are initialized automatically on first connection. Keep the connection URL server-only; never prefix it with `NEXT_PUBLIC_`.
 
-### Test login (local only)
+### Local demo login
 
-For local evaluation, run `npm run seed:demo` once, then sign in with **demo@muse.studio** / **MuseDemo2026!**. This creates an account in the configured MongoDB database and is blocked when `NODE_ENV=production`; never expose this demo account or password in a deployed application. Alternatively, create a regular account from the signup page and share its credentials securely with your evaluator.
+Run `npm run seed:demo` once, then sign in with **demo@muse.studio** / **MuseDemo2026!**. This account is for local testing only and cannot be seeded in production. For the live site, use the evaluator account credentials shared separately; never put production login credentials in this repository.
 
 ### AI provider and free-tier setup
 
@@ -49,6 +49,10 @@ The Gemini free tier is the safest choice for assessment because it has publishe
 
 The app stores users, sessions, credits, and generation history in MongoDB. A MongoDB replica set with multi-document transaction support is required for safe credit charging. Create a database with MongoDB Atlas or another compatible provider, then set `MONGODB_URI` and optionally `MONGODB_DATABASE` in the hosting provider's server-side environment settings. The app can run on a Node.js host or a serverless Next.js host such as Vercel; MongoDB persists data independently of the app filesystem.
 
+### Live application
+
+The deployed application is available at [https://songwritingstudio.vercel.app/](https://songwritingstudio.vercel.app/). The evaluator login is provided separately and is not stored in this repository. OpenAI is an optional provider and API requests may consume account credit; use the Gemini free-tier configuration when the assessment must avoid paid API usage.
+
 ### Migrating an existing local SQLite database
 
 The one-time migration script copies users, sessions, and generations to an **empty** MongoDB database. Set `MONGODB_URI` (and optionally `MONGODB_DATABASE`) in your environment, then run:
@@ -59,7 +63,7 @@ npm run migrate:sqlite
 
 By default, it reads `data/studio.sqlite`. To select another source, set `SQLITE_DATABASE_PATH` to its path. The destination must support transactions. The script refuses to import into non-empty collections and leaves the SQLite file unchanged. Back up both databases before migration.
 
-Deploying also requires an operator-provided key for the selected AI provider and a MongoDB connection URL. Neither hosting account nor secrets were supplied with this workspace, so there is no live URL or shared test account claimed here.
+Keep the MongoDB URI and AI provider keys in the host's secret environment-variable settings. Do not commit `.env` or paste secret values into the README.
 
 ## Security and operational notes
 
@@ -70,13 +74,11 @@ Deploying also requires an operator-provided key for the selected AI provider an
 - Configure HTTPS, backups, rate limiting, database monitoring, privacy disclosures, and a transaction-capable MongoDB deployment before public production use.
 - Review the applicable Gemini API terms and do not use unpaid Gemini for users in restricted regions or users under 18.
 
-## Assessment answers (submission draft)
-
-Please personalize these answers to match your own experience before submitting.
+## Assessment answers
 
 ### 1. How did you find and select your free AI model/API? What are its limitations, and how would you replace it later?
 
-I checked Google's official Gemini model, pricing, rate-limit, and terms pages rather than relying on a third-party list. I chose Gemini 3.5 Flash-Lite as the assessment's default because the current model page lists text input and output as free on the API free tier, and one API supports both writing tasks. The quota is project-specific and can change; Google's terms also say unpaid prompts and replies may be reviewed or used to improve its services. I also added an optional OpenAI adapter for accounts that already have promotional credits, but OpenAI's API is normally token-priced, so I would not use it after those credits run out. The provider and model are server-configurable and isolated in `lib/ai.ts`, so the app's forms, history, and credit rules remain unchanged if I switch providers.
+I compared the providers using their official model, pricing, limits, and terms pages. I chose Gemini Flash-Lite as the default because Google's pricing page lists a free tier for text generation, and it can handle both lyrics and music prompts. Its limits and model availability can change, and Google says unpaid-tier content may be reviewed or used to improve its services. I also implemented and tested an OpenAI adapter, but OpenAI API usage can cost money, so I would use it only when eligible free credits cover the requests; provider and model settings let me switch without changing the app features.
 
 ### 2. Two requests arrive simultaneously when a user has enough credits for only one. How do you prevent both from spending them?
 
@@ -84,7 +86,7 @@ I reserve credits with one conditional MongoDB update: increase `reserved_credit
 
 ### 3. Which AI coding tools did you use? Give one example where AI helped and one where its output needed fixing.
 
-I used GitHub Copilot in VS Code (including this Copilot coding assistant) to build the UI, API routes, and documentation. It helped me move quickly from the assessment requirements to a working form and server-side request flow. One important correction was checking the model's official live documentation instead of keeping an older Gemini model name from an initial draft; the selected model and free-tier details were updated to match Google's current docs. I also reviewed the concurrent-credit path and made the reservation and final debit explicit in the database rather than trusting a client-side balance check.
+I used GitHub Copilot in VS Code to help build the interface, API routes, and tests. It helped turn the assessment requirements into working forms and server-side generation flows. I checked provider and model details against official documentation rather than relying on an outdated model name from an early draft. I also changed the original local SQLite approach to MongoDB for deployment and verified that credit reservation is enforced by the database rather than only by the UI.
 
 ### 4. How would you introduce a monthly subscription with recurring credits using Stripe?
 
@@ -92,7 +94,7 @@ I would create Stripe Products and Prices, then use Checkout for the subscriptio
 
 ### 5. Your application is live but suddenly becomes slow. What would you investigate first?
 
-I would first confirm the scope and timing using request latency, error-rate, traffic, and deployment metrics, then trace one slow request end to end. I would separate time spent waiting on Gemini from app-server, MongoDB, and network time; provider quota or latency can dominate generation requests. I would check recent deployments, logs, slow queries, CPU/memory, and traffic spikes, then reproduce with a small load test and fix the measured bottleneck. I would avoid adding caching or scaling until the traces identify the cause.
+I would first confirm the timing and scope using request latency, error-rate, traffic, and deployment metrics, then trace a slow request end to end. I would separate time spent waiting on the AI provider from application, MongoDB, and network time. I would check recent deployments, logs, slow queries, CPU/memory, and traffic spikes, then reproduce the issue and fix the measured bottleneck. I would avoid adding caching or scaling until the traces identify the cause.
 
 ## AI usage note
 
